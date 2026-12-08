@@ -537,7 +537,6 @@ def template_triggers(t_num):
         # data) whenever marg_ta_idx is -1.
         raws = None
         segment_psd = None
-        ep_ec_hh = None
 
         if grid is not None:
             # DYN_RANGE_FAC-scaled data is what stilde.psd is estimated
@@ -601,20 +600,10 @@ def template_triggers(t_num):
             # rewrite lands) are what the chisq veto regenerates the
             # comparison waveform from directly, instead of the
             # harmonic-weighted-sum reconstruction it used before.
-            #
-            # The PSD-dependent Ep/Ec/hh (Gram matrix of the raw
-            # harmonics + grid products) are built ONCE here and shared
-            # with the power chisq below, which needs the same Ep/Ec for
-            # the same template and segment.
-            ep_ec_hh = tha_marginalize.derive_ep_ec_hh(
-                raws, grid['A'], grid['B'], segment_psd,
-                grid['df'], grid['kmin'], grid['kmax'])
             (marg_lnl, marg_theta, marg_alpha, marg_psi,
              marg_snr, marg_phase, marg_ta_idx) = tha_marginalize.marginalize_for_psd(
-                grid, raws, segment_psd, marg_z,
-                n_psi=opt.marg_n_psi,
-                method=opt.marg_lnl_method, return_bestfit=True,
-                ep_ec_hh=ep_ec_hh)
+                grid, raws, segment_psd, marg_z, n_psi=opt.marg_n_psi,
+                method=opt.marg_lnl_method, return_bestfit=True)
             out_vals['marg_lnl'] = marg_lnl.astype(float32)
             out_vals['marg_theta'] = numpy.asarray(marg_theta, dtype=float32)
             out_vals['marg_alpha'] = numpy.asarray(marg_alpha, dtype=float32)
@@ -704,9 +693,7 @@ def template_triggers(t_num):
               power_chisq.values(corrs, snrv_full, norm,
                                  idx+stilde.analyze.start, template_comps,
                                  grid, raws, segment_psd,
-                                 out_vals['marg_ta_idx'], out_vals['marg_psi'],
-                                 ep_ec=(None if ep_ec_hh is None
-                                        else ep_ec_hh[:2]))
+                                 out_vals['marg_ta_idx'], out_vals['marg_psi'])
 
         out_vals['sg_chisq'] = sg_chisq.values(
             stilde / stilde.psd ** 0.5, template_comps[0],
