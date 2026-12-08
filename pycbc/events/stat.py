@@ -2401,7 +2401,8 @@ class PhaseTDMARGStatistic(QuadratureSumStatistic):
     """
 
     def __init__(self, sngl_ranking, files=None, ifos=None,
-                 pregenerate_hist=True, num_comps=5, seed=None, **kwargs):
+                 pregenerate_hist=True, num_comps=5, seed=None, n_psi=16,
+                 **kwargs):
         """
         Create a statistic class instance
 
@@ -2425,6 +2426,12 @@ class PhaseTDMARGStatistic(QuadratureSumStatistic):
 
         seed: int, optional
             Seed for the random jitter used to dequantize the grid points.
+
+        n_psi: int, optional
+            Number of psi grid points the inspiral jobs used
+            (pycbc_inspiral_tha --marg-n-psi), so the stored marg_psi values
+            are spaced pi / n_psi apart; sets the width of the psi jitter.
+            Default 16.
         """
 
         QuadratureSumStatistic.__init__(self, sngl_ranking, files=files,
@@ -2465,7 +2472,7 @@ class PhaseTDMARGStatistic(QuadratureSumStatistic):
 
         # Grid spacings used for the dequantizing jitter
         self.dalpha = numpy.pi / 12      # 2 pi / n_alpha
-        self.dpsi = numpy.pi / 16        # pi / n_psi
+        self.dpsi = numpy.pi / int(n_psi)  # must match --marg-n-psi
         self.dcostheta = 1. / 12         # 2 / n_theta
 
         # Some memory
@@ -3613,7 +3620,8 @@ class ExactCoincTerm(object):
                  q_pol=4, l_tau=12, l_az=24, l_pol=6, r_tau=24, r_az=48,
                  r_pol=12, check_ref='reference', psd_mode='segment',
                  bound_margin=2., refine_above=4., gram_bins=8192,
-                 phase_time=1, phase_time_sign=-1., phase_time_freq=0.):
+                 phase_time=1, phase_time_sign=-1., phase_time_freq=0.,
+                 timing_method='bandwidth', timing_bound_range=1.25):
         self.ifos = list(ifos)
         if len(self.ifos) != 2:
             raise ValueError('The exact coincident term is for two ifos')
@@ -3681,6 +3689,24 @@ class ExactCoincTerm(object):
         self.phase_time = bool(float(phase_time))
         self.phase_time_sign = float(phase_time_sign)
         self.phase_time_freq = float(phase_time_freq)
+        # Timing error of each ifo, sigma_t,d = k_d / rho_d:
+        # 'bandwidth': k_d = 1 / (2 pi sigma_f,d) (Fairhurst 2009, 2011),
+        #   with sigma_f,d the template's effective bandwidth in that ifo,
+        #   sigma_f^2 = <f^2> - <f>^2, the averages weighted by
+        #   |h1(f)|^2 / PSD_d(f) (h1 the dominant harmonic), for the PSD
+        #   segment of the trigger;
+        # 'fixed': k_d = timing_uncertainty * snr_reference for every
+        #   template and ifo (the earlier behaviour).
+        # timing_bound_range: the decimation bound uses k_d from the
+        # reference PSD (it is computed per trigger, before the segment PSDs
+        # are needed); a segment's k_d is assumed to be within this factor
+        # of it, and the bound takes the most favourable value in that range
+        self.timing_method = str(timing_method)
+        if self.timing_method not in ('bandwidth', 'fixed'):
+            raise ValueError("timing_method must be 'bandwidth' or 'fixed', "
+                             "not %r" % timing_method)
+        self.timing_bound_range = float(timing_bound_range) \
+            if self.timing_method == 'bandwidth' else 1.
         self.n_refined = 0
         self.t_raws = 0.
         self.t_resp = 0.
@@ -3906,10 +3932,65 @@ class ExactCoincTerm(object):
                 Ep=numpy.conj(numpy.asarray(Ep)) * scale,
                 Ec=numpy.conj(numpy.asarray(Ec)) * scale,
                 hpp=hpp * scale ** 2, hcc=hcc * scale ** 2,
-                hpc=hpc * scale ** 2, fbar=fbar)
+                hpc=hpc * scale ** 2, fbar=fbar,
+                tsig=self._timing_coeff(T, psd, wkey))
             self.t_setup += _time.time() - t0
             self.t_resp += _time.time() - t0
         return self.resp_cache[key]
+
+    def _timing_coeff(self, T, psd, wkey):
+        """
+        k such that this ifo's timing error is sigma_t = k / rho.
+
+        'bandwidth' (Fairhurst 2009, 2011): k = 1 / (2 pi sigma_f), with
+        sigma_f^2 = <f^2> - <f>^2 and <f^n> = sum f^n |h1|^2 / PSD /
+        sum |h1|^2 / PSD over [kmin, kmax), h1 the dominant harmonic. From
+        the band sums of _gram when there are some (sigma_f only needs the
+        smooth band-averaged spectrum), otherwise from h1 itself.
+        'fixed': k = timing_uncertainty * snr_reference.
+        """
+        np = numpy
+        if self.timing_method == 'fixed':
+            return self.timing_uncertainty * self.snr_reference
+        k0, k1 = self.kmin, self.kmax
+        R0 = None
+        if T.get('R') is not None:
+            R0 = T['R'][0]
+        elif T.get('raws') is not None:
+            R0 = np.asarray(T['raws'][0][k0:k1])
+        if R0 is not None:
+            p = np.asarray(psd[k0:k1], dtype=np.float64)
+            w = np.where(p > 0, 1. / np.where(p > 0, p, 1.), 0.) \
+                * np.abs(R0) ** 2
+            fr = (k0 + np.arange(len(w))) * self.df
+            m0, m1, m2 = w.sum(), (fr * w).sum(), (fr * fr * w).sum()
+        elif 'Pf2' in T:
+            wb = getattr(self, '_wb', {}).get(wkey)
+            if wb is None:
+                p = np.asarray(psd[k0:k1], dtype=np.float64)
+                w = np.where(p > 0, 1. / np.where(p > 0, p, 1.), 0.)
+                e = T['edges']
+                wb = np.add.reduceat(w, e[:-1]) / np.diff(e)
+            m0 = float(np.dot(np.real(T['Pb'][0, 0]), wb))
+            m1 = float(np.dot(T['Pf'], wb))
+            m2 = float(np.dot(T['Pf2'], wb))
+        else:
+            return np.nan
+        if not m0 > 0:
+            return np.nan
+        var = m2 / m0 - (m1 / m0) ** 2
+        if not var > 0:
+            return np.nan
+        return 1. / (2. * np.pi * np.sqrt(var))
+
+    def _sig0(self, R, snr):
+        """Combined timing error of the two ifos, sqrt(sigma_H^2 +
+        sigma_L^2) with sigma_d = k_d / rho_d (see _timing_coeff)"""
+        h, l = self.ifos
+        k = [R[i]['tsig'] if numpy.isfinite(R[i].get('tsig', numpy.nan))
+             else self.timing_uncertainty * self.snr_reference
+             for i in (h, l)]
+        return numpy.hypot(k[0] / snr[h], k[1] / snr[l])
 
     def _gram(self, T, psd, nh=None):
         """
@@ -3974,6 +4055,8 @@ class ExactCoincTerm(object):
                 fr = (k0 + np.arange(nk)) * self.df
                 T['Pf'] = np.add.reduceat(fr * np.abs(R[0]) ** 2,
                                           edges[:-1])
+                T['Pf2'] = np.add.reduceat(fr ** 2 * np.abs(R[0]) ** 2,
+                                           edges[:-1])
             wb = np.add.reduceat(w, edges[:-1]) / np.diff(edges)
             if key is not None:
                 self._wb[key] = wb
@@ -4347,10 +4430,7 @@ class ExactCoincTerm(object):
                                 None if keep_i is None else keep_i[ifo], lnw)
                   for ifo in self.ifos)
 
-        sig0 = numpy.hypot(self.timing_uncertainty * self.snr_reference
-                           / snr[h],
-                           self.timing_uncertainty * self.snr_reference
-                           / snr[l])
+        sig0 = self._sig0(R, snr)
         sigf = numpy.sqrt(sig0 ** 2 + 2 * self.timing_floor ** 2)
         F0, lnsky = self._sky_nodes(dt, sigf, n_tau, n_az)
         rot = None
@@ -4533,6 +4613,15 @@ class ExactCoincTerm(object):
                         self.t_bterms, self._bt_calls)
         return c, rho
 
+    def timing_coeff_ref(self, ifo, tid):
+        """k_d (sigma_t = k_d / rho) of a template in one ifo for the
+        reference PSD, used by the decimation bound (see _timing_coeff)"""
+        if not self.loaded:
+            self.load()
+        if self._template(tid) is None:
+            return numpy.nan
+        return self._responses(tid, ifo, 'ref')['tsig']
+
     def _batch(self, stats, dt, tid, ipsd):
         """
         The exact term for many quiet coincs of one template at once (same
@@ -4584,10 +4673,7 @@ class ExactCoincTerm(object):
                              axis=(1, 2)) - numpy.log(na)
 
         # ring of each coinc: quiet_ring points spread evenly along it
-        sig0 = numpy.hypot(self.timing_uncertainty * self.snr_reference
-                           / snr[h],
-                           self.timing_uncertainty * self.snr_reference
-                           / snr[l])
+        sig0 = self._sig0(R, snr)
         sigf = numpy.sqrt(sig0 ** 2 + 2 * self.timing_floor ** 2)
         lo = numpy.searchsorted(self.tau_sorted, dt - 6 * sigf)
         hi = numpy.searchsorted(self.tau_sorted, dt + 6 * sigf)
@@ -4730,8 +4816,7 @@ class ExactCoincTerm(object):
         for ifo in self.ifos:
             keep |= lt[ifo] >= lt[ifo].max() - self.prune
         lnw = lnw_all[keep]
-        sig0 = numpy.hypot(*[self.timing_uncertainty * self.snr_reference / s
-                             for s in snrs])
+        sig0 = self._sig0(R, dict(zip(self.ifos, snrs)))
         sigf = numpy.sqrt(sig0 ** 2 + 2 * self.timing_floor ** 2)
         lo = numpy.searchsorted(self.tau_sorted, dt - 6 * sigf)
         hi = numpy.searchsorted(self.tau_sorted, dt + 6 * sigf)
@@ -4803,6 +4888,15 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
       exact_max_ring, exact_n_pol, exact_prune, exact_amp_phase_floor,
       exact_timing_floor, exact_timing_uncertainty, exact_snr_reference,
       exact_n_fine        see ExactCoincTerm
+      exact_timing_method  'bandwidth' (default): each ifo's timing error
+                           is 1 / (2 pi rho sigma_f), sigma_f the
+                           template's effective bandwidth for that ifo's
+                           PSD (Fairhurst 2009, 2011); 'fixed': the earlier
+                           exact_timing_uncertainty * exact_snr_reference
+                           / rho for every template and ifo
+      exact_timing_bound_range  factor by which a PSD segment's timing
+                           coefficient may differ from the reference PSD's
+                           in the decimation bound (default 1.25)
     """
 
     def __init__(self, sngl_ranking, files=None, ifos=None, **kwargs):
@@ -4834,6 +4928,7 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
         self.check_bound = bool(conv(ex.pop('check_bound', 0)))
         self.single_dtype.append(('exact_c', numpy.float32))
         self.single_dtype.append(('exact_rho', numpy.float32))
+        self.single_dtype.append(('exact_tsig', numpy.float32))
         self.exact = ExactCoincTerm(self.model_ifos, grid, bank, psds,
                                     **{k: conv(v) for k, v in ex.items()})
         self.n_exact = 0
@@ -4855,6 +4950,7 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
         # per-trigger terms of the upper bound used to skip coincs that
         # cannot reach a decimation threshold
         singles['exact_c'] = numpy.nan
+        singles['exact_tsig'] = numpy.nan
         singles['exact_rho'] = numpy.sqrt(2. * numpy.maximum(
             singles['marg_lnl'].astype(numpy.float64), 1e-9))
         ifo = getattr(trigs, 'ifo', None)
@@ -4864,6 +4960,8 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
                 if numpy.all(singles['template_id'] == tid):
                     c, _ = self.exact.trigger_terms(ifo, singles, tid)
                     singles['exact_c'] = c
+                    singles['exact_tsig'] = self.exact.timing_coeff_ref(
+                        ifo, tid)
             except Exception as e:  # pylint:disable=broad-except
                 logger.warning('Exact term bound terms failed: %s', e)
             r = singles['exact_rho']
@@ -4871,7 +4969,7 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
         return singles
 
     def _exact_bound_terms(self, rho_ref, rho_oth, c_ref, c_oth,
-                           time_addition, dt=None):
+                           time_addition, dt=None, k_ref=None, k_oth=None):
         """
         Upper bound on (exact term + SNR terms): the amplitude/phase density
         is at most rho_H rho_L / 2 pi, and the joint sum at most e^(best
@@ -4884,8 +4982,16 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
             ex.load()
         noise_twindow = coinc_rate.multiifo_noise_coincident_area(
             self.hist_ifos, time_addition)
-        sig0 = numpy.hypot(ex.timing_uncertainty * ex.snr_reference / rho_ref,
-                           ex.timing_uncertainty * ex.snr_reference / rho_oth)
+        # timing coefficients k_d (sigma_t,d = k_d / rho_d, see
+        # ExactCoincTerm._timing_coeff); the fixed value where unknown, as
+        # in the exact term itself
+        kfix = ex.timing_uncertainty * ex.snr_reference
+        def kval(k):
+            if k is None:
+                return kfix
+            k = numpy.asarray(k, dtype=numpy.float64)
+            return numpy.where(numpy.isfinite(k), k, kfix)
+        sig0 = numpy.hypot(kval(k_ref) / rho_ref, kval(k_oth) / rho_oth)
         sigf = numpy.sqrt(sig0 ** 2 + 2 * ex.timing_floor ** 2)
         c = numpy.minimum(c_ref, c_oth)
         c = numpy.where(numpy.isfinite(c), c, numpy.inf)
@@ -4900,7 +5006,14 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
         if dt is None:
             lnT = -numpy.log(2 * D) + 0. * sigf
         else:
-            p = ndtr((D - dt) / sigf) - ndtr((-D - dt) / sigf)
+            # the segment PSD's k_d can differ from the reference PSD's (up
+            # to the factor timing_bound_range): take the largest time
+            # density over that range of widths
+            r = getattr(ex, 'timing_bound_range', 1.)
+            p = 0.
+            for g in numpy.geomspace(1. / r, r, 9 if r > 1 else 1):
+                sg = numpy.sqrt((g * sig0) ** 2 + 2 * ex.timing_floor ** 2)
+                p = numpy.maximum(p, ndtr((D - dt) / sg) - ndtr((-D - dt) / sg))
             lnT = numpy.log(numpy.maximum(p, 1e-300)) - numpy.log(2 * D)
         return (lnT + numpy.log(noise_twindow * 2 * numpy.pi)
                 + numpy.log(rho_oth) - 4. * numpy.log(rho_ref / self.ref_snr)
@@ -4935,7 +5048,9 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
             stat[other]['exact_rho'].astype(numpy.float64),
             stat[ref]['exact_c'].astype(numpy.float64),
             stat[other]['exact_c'].astype(numpy.float64),
-            kwargs['time_addition'], dt=dt)
+            kwargs['time_addition'], dt=dt,
+            k_ref=stat[ref]['exact_tsig'].astype(numpy.float64),
+            k_oth=stat[other]['exact_tsig'].astype(numpy.float64))
         return numpy.where(numpy.isfinite(ub), ub, numpy.inf)
 
     def rank_stat_coinc(self, s, slide, step, to_shift,

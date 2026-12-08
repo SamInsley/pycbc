@@ -268,12 +268,22 @@ def weighted_correlation(a, b, psd, df, kmin, kmax):
 
 
 def raw_gram_matrix(raws, psd, df, kmin, kmax):
-    """5x5 Hermitian Gram matrix Graw[j,k] = <v_j|v_k>_psd."""
+    """5x5 Hermitian Gram matrix Graw[j,k] = <v_j|v_k>_psd
+    = 4 df sum_f conj(v_j) v_k / psd, over [kmin, kmax).
+
+    Same result as calling weighted_correlation for every (j, k) pair,
+    but each harmonic is whitened (divided by sqrt(psd)) only once and
+    the 15 sums are done as BLAS dot products (np.vdot conjugates its
+    first argument), which is ~3x faster.
+    """
     n = len(raws)
+    isq = 1. / np.sqrt(psd[kmin:kmax])
+    W = [np.asarray(r[kmin:kmax]) * isq for r in raws]
     G = np.zeros((n, n), dtype=np.complex128)
     for j in range(n):
-        for k in range(j, n):
-            val = weighted_correlation(raws[j], raws[k], psd, df, kmin, kmax)
+        G[j, j] = 4. * df * np.vdot(W[j], W[j]).real
+        for k in range(j + 1, n):
+            val = 4. * df * np.vdot(W[j], W[k])
             G[j, k] = val
             G[k, j] = val.conjugate()
     return G
@@ -392,7 +402,8 @@ def fold_psi(Ep, Ec, hh_pp, hh_cc, hh_pc, dpsi, weights_ta, n_psi):
 
 
 def marginalize_for_psd(template_grid, raws, psd, z, n_psi=16, method='max',
-                        lookup_table=None, return_bestfit=False):
+                        lookup_table=None, return_bestfit=False,
+                        ep_ec_hh=None):
     """
     All-in-one per-segment call: given a template's PSD-independent grid
     data (as returned by one entry of ``load_raw_grid_file``, MINUS the
@@ -466,10 +477,22 @@ def marginalize_for_psd(template_grid, raws, psd, z, n_psi=16, method='max',
         such treatment -- it only ever enters downstream through a smooth
         cos(2*(psi-dpsi))/sin(2*(psi-dpsi)) rotation, so a float32 psi is
         fine to reuse directly.
+
+    Other Parameters
+    ----------------
+    ep_ec_hh : tuple, optional
+        The (Ep, Ec, hh_pp, hh_cc, hh_pc) result of derive_ep_ec_hh for
+        exactly this template_grid, raws and psd. Pass it when the caller
+        already has it (pycbc_inspiral_tha computes it once per template
+        and segment and also gives it to the power chisq), to avoid
+        building the Gram matrix twice. If None (default) it is computed
+        here.
     """
-    Ep, Ec, hh_pp, hh_cc, hh_pc = derive_ep_ec_hh(
-        raws, template_grid['A'], template_grid['B'],
-        psd, template_grid['df'], template_grid['kmin'], template_grid['kmax'])
+    if ep_ec_hh is None:
+        ep_ec_hh = derive_ep_ec_hh(
+            raws, template_grid['A'], template_grid['B'], psd,
+            template_grid['df'], template_grid['kmin'], template_grid['kmax'])
+    Ep, Ec, hh_pp, hh_cc, hh_pc = ep_ec_hh
     M, hh, ln_weight, psi_grid = fold_psi(
         Ep, Ec, hh_pp, hh_cc, hh_pc,
         template_grid['dpsi'], template_grid['weights_ta'], n_psi)
