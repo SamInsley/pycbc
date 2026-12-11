@@ -3621,7 +3621,7 @@ class ExactCoincTerm(object):
                  r_pol=12, check_ref='reference', psd_mode='segment',
                  bound_margin=2., refine_above=4., gram_bins=8192,
                  phase_time=1, phase_time_sign=-1., phase_time_freq=0.,
-                 timing_method='bandwidth', timing_bound_range=1.25):
+                 timing_method='bestfit', timing_bound_range=1.25):
         self.ifos = list(ifos)
         if len(self.ifos) != 2:
             raise ValueError('The exact coincident term is for two ifos')
@@ -3690,11 +3690,14 @@ class ExactCoincTerm(object):
         self.phase_time_sign = float(phase_time_sign)
         self.phase_time_freq = float(phase_time_freq)
         # Timing error of each ifo, sigma_t,d = k_d / rho_d:
-        # 'bandwidth': k_d = 1 / (2 pi sigma_f,d) (Fairhurst 2009, 2011),
-        #   with sigma_f,d the template's effective bandwidth in that ifo,
-        #   sigma_f^2 = <f^2> - <f>^2, the averages weighted by
-        #   |h1(f)|^2 / PSD_d(f) (h1 the dominant harmonic), for the PSD
-        #   segment of the trigger;
+        # 'bestfit' (default): k_d = 1 / (2 pi sigma_f,d) (Fairhurst 2009,
+        #   2011), with sigma_f,d the effective bandwidth, sigma_f^2 =
+        #   <f^2> - <f>^2, the averages weighted by |h(f)|^2 / PSD_d(f),
+        #   of the trigger's best-fit waveform in that ifo: the grid
+        #   orientation and plus/cross mix that maximize its single-ifo
+        #   likelihood (see _tsig_bestfit), for the trigger's PSD segment;
+        # 'bandwidth': the same, but with h = h1, the dominant harmonic,
+        #   for every trigger of the template;
         # 'fixed': k_d = timing_uncertainty * snr_reference for every
         #   template and ifo (the earlier behaviour).
         # timing_bound_range: the decimation bound uses k_d from the
@@ -3702,11 +3705,11 @@ class ExactCoincTerm(object):
         # are needed); a segment's k_d is assumed to be within this factor
         # of it, and the bound takes the most favourable value in that range
         self.timing_method = str(timing_method)
-        if self.timing_method not in ('bandwidth', 'fixed'):
-            raise ValueError("timing_method must be 'bandwidth' or 'fixed', "
-                             "not %r" % timing_method)
+        if self.timing_method not in ('bestfit', 'bandwidth', 'fixed'):
+            raise ValueError("timing_method must be 'bestfit', 'bandwidth' "
+                             "or 'fixed', not %r" % timing_method)
         self.timing_bound_range = float(timing_bound_range) \
-            if self.timing_method == 'bandwidth' else 1.
+            if self.timing_method != 'fixed' else 1.
         self.n_refined = 0
         self.t_raws = 0.
         self.t_resp = 0.
@@ -3933,7 +3936,9 @@ class ExactCoincTerm(object):
                 Ec=numpy.conj(numpy.asarray(Ec)) * scale,
                 hpp=hpp * scale ** 2, hcc=hcc * scale ** 2,
                 hpc=hpc * scale ** 2, fbar=fbar,
-                tsig=self._timing_coeff(T, psd, wkey))
+                tsig=self._timing_coeff(T, psd, wkey),
+                mom=(self._moment_matrices(T, psd, wkey)
+                     if self.timing_method == 'bestfit' else None))
             self.t_setup += _time.time() - t0
             self.t_resp += _time.time() - t0
         return self.resp_cache[key]
@@ -3983,14 +3988,105 @@ class ExactCoincTerm(object):
             return np.nan
         return 1. / (2. * np.pi * np.sqrt(var))
 
-    def _sig0(self, R, snr):
+    def _moment_matrices(self, T, psd, wkey):
+        """
+        Frequency moments of the template's harmonics, (3, nh, nh) with
+        mom[n, a, b] proportional to sum f^n conj(raw_a) raw_b / PSD over
+        [kmin, kmax) (n = 0, 1, 2), so that for a waveform
+        h = sum_a c_a raw_a, <f^n> = c^H mom[n] c / c^H mom[0] c (see
+        _tsig_bestfit). From the band sums of _gram (band-centre
+        frequencies; the bands are ~0.1 Hz wide) when the harmonics have
+        been freed, otherwise exactly. None if neither is available.
+        """
+        np = numpy
+        k0, k1 = self.kmin, self.kmax
+        R = T.get('R')
+        if R is None and T.get('raws') is not None:
+            R = np.array([np.asarray(r[k0:k1]) for r in T['raws']],
+                         dtype=np.complex128)
+        if R is not None:
+            p = np.asarray(psd[k0:k1], dtype=np.float64)
+            w = np.where(p > 0, 1. / np.where(p > 0, p, 1.), 0.)
+            fr = (k0 + np.arange(R.shape[1])) * self.df
+            Rc = np.conj(R)
+            return np.stack([(Rc * (w * fr ** n)) @ R.T for n in range(3)])
+        if 'Pb' in T:
+            e = T['edges']
+            wb = getattr(self, '_wb', {}).get(wkey)
+            if wb is None:
+                p = np.asarray(psd[k0:k1], dtype=np.float64)
+                w = np.where(p > 0, 1. / np.where(p > 0, p, 1.), 0.)
+                wb = np.add.reduceat(w, e[:-1]) / np.diff(e)
+            fb = (k0 + 0.5 * (e[:-1] + e[1:] - 1)) * self.df
+            return np.stack([T['Pb'] @ (wb * fb ** n) for n in range(3)])
+        return None
+
+    def _tsig_bestfit(self, Q, lt, T, R):
+        """
+        k = 1 / (2 pi sigma_f) of each trigger's best-fit waveform: the
+        grid orientation with the largest single-ifo ln L (lt) and, there,
+        the plus/cross mix x = (x+, xx) maximizing (x.Q.x) / (x.M.x), the
+        top eigenvector of the 2x2 problem lt solves. The waveform is then
+        x+ h+ + xx hx = sum_a (x+ A_a + xx B_a) raw_a, and its bandwidth
+        follows from the moment matrices (_moment_matrices). Q and lt are
+        as returned by _proj, for n triggers (2-d) or one (1-d). NaN where
+        it cannot be computed (the caller falls back to R['tsig']).
+        """
+        np = numpy
+        mom = R.get('mom')
+        lt = np.asarray(lt)
+        one = lt.ndim == 1
+        if mom is None or lt.size == 0:
+            return np.nan if one else np.full(len(lt), np.nan)
+        q11, q22, q12, m11, m22, m12 = [np.atleast_2d(v) if np.ndim(v) else v
+                                        for v in Q]
+        lt2 = np.atleast_2d(lt)
+        n = lt2.shape[0]
+        i = np.argmax(lt2, axis=1)
+        r = np.arange(n)
+        mm = [np.broadcast_to(v, lt2.shape)[r, i] for v in (m11, m22, m12)]
+        qq = [np.broadcast_to(v, lt2.shape)[r, i] for v in (q11, q22, q12)]
+        mu = 2. * lt2[r, i]
+        a1, b1 = qq[2] - mu * mm[2], -(qq[0] - mu * mm[0])
+        a2, b2 = qq[1] - mu * mm[1], -(qq[2] - mu * mm[2])
+        use2 = a2 * a2 + b2 * b2 > a1 * a1 + b1 * b1
+        xp, xc = np.where(use2, a2, a1), np.where(use2, b2, b1)
+        nh = mom.shape[1]
+        A = np.asarray(T['A'])[:, :nh]
+        B = np.asarray(T['B'])[:, :nh]
+        c = xp[:, None] * A[i] + xc[:, None] * B[i]
+        m = np.real(np.einsum('ta,nab,tb->tn', np.conj(c), mom, c))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            var = m[:, 2] / m[:, 0] - (m[:, 1] / m[:, 0]) ** 2
+            k = np.where((m[:, 0] > 0) & (var > 0),
+                         1. / (2. * np.pi * np.sqrt(np.abs(var))), np.nan)
+        return float(k[0]) if one else k
+
+    def _sig0(self, R, snr, k=None):
         """Combined timing error of the two ifos, sqrt(sigma_H^2 +
-        sigma_L^2) with sigma_d = k_d / rho_d (see _timing_coeff)"""
+        sigma_L^2) with sigma_d = k_d / rho_d. k: optional per-trigger k_d
+        for each ifo (see _tsig_bestfit); where missing or NaN, the
+        template's R['tsig'] (see _timing_coeff), and failing that the fixed
+        timing_uncertainty * snr_reference."""
         h, l = self.ifos
-        k = [R[i]['tsig'] if numpy.isfinite(R[i].get('tsig', numpy.nan))
-             else self.timing_uncertainty * self.snr_reference
-             for i in (h, l)]
-        return numpy.hypot(k[0] / snr[h], k[1] / snr[l])
+        kk = []
+        for i in (h, l):
+            base = R[i].get('tsig', numpy.nan)
+            if not numpy.isfinite(base):
+                base = self.timing_uncertainty * self.snr_reference
+            if k is not None and k.get(i) is not None:
+                ki = numpy.asarray(k[i], dtype=numpy.float64)
+                kk.append(numpy.where(numpy.isfinite(ki), ki, base))
+            else:
+                kk.append(base)
+        return numpy.hypot(kk[0] / snr[h], kk[1] / snr[l])
+
+    def _ktrig(self, Q, lt, T, R):
+        """Per-trigger k for each ifo when timing_method is 'bestfit'"""
+        if self.timing_method != 'bestfit':
+            return None
+        return {ifo: self._tsig_bestfit(Q[ifo], lt[ifo], T, R[ifo])
+                for ifo in self.ifos}
 
     def _gram(self, T, psd, nh=None):
         """
@@ -4430,7 +4526,7 @@ class ExactCoincTerm(object):
                                 None if keep_i is None else keep_i[ifo], lnw)
                   for ifo in self.ifos)
 
-        sig0 = self._sig0(R, snr)
+        sig0 = self._sig0(R, snr, self._ktrig(Q, lt, T, R))
         sigf = numpy.sqrt(sig0 ** 2 + 2 * self.timing_floor ** 2)
         F0, lnsky = self._sky_nodes(dt, sigf, n_tau, n_az)
         rot = None
@@ -4567,22 +4663,26 @@ class ExactCoincTerm(object):
         tot += lnsky
         return tot
 
-    def trigger_terms(self, ifo, stats, tid):
+    def trigger_terms(self, ifo, stats, tid, return_tsig=False):
         """
         For single triggers of one ifo and template: c = (best ln L over the
         orientations and polarisation mix) - lambda, and the SNR used in the
         exact term. c bounds how much the other ifo's trigger can raise the
         joint sum (see ExpFitFgBgNormMARGExactStatistic.coinc_upper_bound).
-        NaN where it cannot be computed.
+        NaN where it cannot be computed. With return_tsig, also each
+        trigger's k (sigma_t = k / rho) for the reference PSD, for the
+        decimation bound: per trigger (_tsig_bestfit) when timing_method
+        is 'bestfit', otherwise the template's (timing_coeff_ref).
         """
         if not self.loaded:
             self.load()
         n = len(stats)
         c = numpy.full(n, numpy.nan)
+        ktr = numpy.full(n, numpy.nan)
         rho = numpy.sqrt(2. * numpy.maximum(numpy.asarray(
             stats['marg_lnl'], dtype=numpy.float64), 1e-9))
         if n == 0 or self._template(tid) is None:
-            return c, rho
+            return (c, rho, ktr) if return_tsig else (c, rho)
         import time as _time
         t0 = _time.time()
         s0 = self.t_setup
@@ -4600,6 +4700,13 @@ class ExactCoincTerm(object):
                 _, Q, lt = self._proj(stats[mm], R)
                 lam = self._singles(Q, 8, None, lnw)
                 c[mm] = lt.max(axis=1) - lam
+                if return_tsig and self.timing_method == 'bestfit':
+                    ktr[mm] = self._tsig_bestfit(Q, lt, self._template(tid),
+                                                 R)
+            if return_tsig:
+                kref = R['tsig'] if numpy.isfinite(R.get('tsig', numpy.nan)) \
+                    else numpy.nan
+                ktr = numpy.where(numpy.isfinite(ktr), ktr, kref)
         except Exception as e:  # pylint:disable=broad-except
             logger.warning('Exact term bound failed for template %d: %s',
                            tid, e)
@@ -4611,7 +4718,7 @@ class ExactCoincTerm(object):
             logger.info('Exact term bound terms: template %d %s, %d triggers, '
                         '%.1f s so far (%d calls)', tid, ifo, n,
                         self.t_bterms, self._bt_calls)
-        return c, rho
+        return (c, rho, ktr) if return_tsig else (c, rho)
 
     def timing_coeff_ref(self, ifo, tid):
         """k_d (sigma_t = k_d / rho) of a template in one ifo for the
@@ -4673,7 +4780,7 @@ class ExactCoincTerm(object):
                              axis=(1, 2)) - numpy.log(na)
 
         # ring of each coinc: quiet_ring points spread evenly along it
-        sig0 = self._sig0(R, snr)
+        sig0 = self._sig0(R, snr, self._ktrig(Q, lt, T, R))
         sigf = numpy.sqrt(sig0 ** 2 + 2 * self.timing_floor ** 2)
         lo = numpy.searchsorted(self.tau_sorted, dt - 6 * sigf)
         hi = numpy.searchsorted(self.tau_sorted, dt + 6 * sigf)
@@ -4816,7 +4923,8 @@ class ExactCoincTerm(object):
         for ifo in self.ifos:
             keep |= lt[ifo] >= lt[ifo].max() - self.prune
         lnw = lnw_all[keep]
-        sig0 = self._sig0(R, dict(zip(self.ifos, snrs)))
+        sig0 = self._sig0(R, dict(zip(self.ifos, snrs)),
+                          self._ktrig(Q, lt, T, R))
         sigf = numpy.sqrt(sig0 ** 2 + 2 * self.timing_floor ** 2)
         lo = numpy.searchsorted(self.tau_sorted, dt - 6 * sigf)
         hi = numpy.searchsorted(self.tau_sorted, dt + 6 * sigf)
@@ -4888,12 +4996,15 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
       exact_max_ring, exact_n_pol, exact_prune, exact_amp_phase_floor,
       exact_timing_floor, exact_timing_uncertainty, exact_snr_reference,
       exact_n_fine        see ExactCoincTerm
-      exact_timing_method  'bandwidth' (default): each ifo's timing error
+      exact_timing_method  'bestfit' (default): each ifo's timing error
                            is 1 / (2 pi rho sigma_f), sigma_f the
-                           template's effective bandwidth for that ifo's
-                           PSD (Fairhurst 2009, 2011); 'fixed': the earlier
-                           exact_timing_uncertainty * exact_snr_reference
-                           / rho for every template and ifo
+                           effective bandwidth (Fairhurst 2009, 2011) of
+                           the trigger's best-fit waveform (grid
+                           orientation and plus/cross mix) for that ifo's
+                           PSD; 'bandwidth': the same with the dominant
+                           harmonic's bandwidth for every trigger;
+                           'fixed': the earlier exact_timing_uncertainty
+                           * exact_snr_reference / rho
       exact_timing_bound_range  factor by which a PSD segment's timing
                            coefficient may differ from the reference PSD's
                            in the decimation bound (default 1.25)
@@ -4958,10 +5069,10 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
             try:
                 tid = int(numpy.atleast_1d(singles['template_id'])[0])
                 if numpy.all(singles['template_id'] == tid):
-                    c, _ = self.exact.trigger_terms(ifo, singles, tid)
+                    c, _, ktr = self.exact.trigger_terms(ifo, singles, tid,
+                                                         return_tsig=True)
                     singles['exact_c'] = c
-                    singles['exact_tsig'] = self.exact.timing_coeff_ref(
-                        ifo, tid)
+                    singles['exact_tsig'] = ktr
             except Exception as e:  # pylint:disable=broad-except
                 logger.warning('Exact term bound terms failed: %s', e)
             r = singles['exact_rho']
