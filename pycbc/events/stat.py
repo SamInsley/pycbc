@@ -4981,12 +4981,10 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
         (signal flow + Jacobian - noise flow) - log(noise volume)
     and is replaced here by ExactCoincTerm's value. The single-detector
     noise rates, network sensitivity and SNR^-4 terms are unchanged, so the
-    two statistics differ only in the coincident term. The flow value is
-    still computed and kept in self.last_flow (one array per call), so the
-    two can be compared coinc by coinc (pycbc_coinc_findtrigs writes it as
-    'stat_flow'). Where the exact term cannot be computed (no PSD covering
-    the trigger time, template missing from the grid) the flow value is
-    used and counted in self.n_fallback.
+    two statistics differ only in the coincident term. Where the exact term
+    cannot be computed (no PSD covering the trigger time, template missing
+    from the grid) the phasetd_exp_fit_fgbg_norm_tha value is used and
+    counted in self.n_fallback. The flows are not used.
 
     Statistic keywords (--statistic-keywords KEY:VALUE):
       exact_grid           marginalisation grid file (as for the inspiral)
@@ -5008,14 +5006,33 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
       exact_timing_bound_range  factor by which a PSD segment's timing
                            coefficient may differ from the reference PSD's
                            in the decimation bound (default 1.25)
+
+    Statistic files: the single-ifo fit files and the
+    phasetd_exp_fit_fgbg_norm_tha signal histogram (as for that statistic),
+    which ranks the coincs without an exact term and gives the ifo order.
+    The flow models are not used.
     """
 
     def __init__(self, sngl_ranking, files=None, ifos=None, **kwargs):
         ex = {k[6:]: kwargs.pop(k) for k in list(kwargs)
               if k.startswith('exact_')}
+        # the flow models are not loaded: coincs are ranked by the exact
+        # term, or by phasetd_exp_fit_fgbg_norm_tha where it is not available
         ExpFitFgBgNormMARGStatistic.__init__(self, sngl_ranking, files=files,
-                                             ifos=ifos, **kwargs)
+                                             ifos=ifos, pregenerate_hist=False,
+                                             **kwargs)
         self.single_dtype.append(('template_id', numpy.int64))
+        # phasetd_exp_fit_fgbg_norm_tha from the same statistic files (fits
+        # and its signal histogram); it also sets the ifo order
+        tha_kw = {k: v for k, v in kwargs.items()
+                  if k not in ('uniform_noise',)}
+        self.tha = ExpFitFgBgNormTHAStatistic(
+            sngl_ranking, files=files, ifos=self.ifos, **tha_kw)
+        self.model_ifos = list(self.tha.hist_ifos)
+        self.hist_ifos = self.model_ifos
+        logger.info('Coincs without an exact term are ranked by '
+                    'phasetd_exp_fit_fgbg_norm_tha; ifo order %s',
+                    self.model_ifos)
         psds = {k[4:]: ex.pop(k) for k in list(ex) if k.startswith('psd_')}
         grid = ex.pop('grid', None)
         bank = ex.pop('bank', None)
@@ -5025,8 +5042,6 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
         if missing:
             raise ValueError('The exact statistic needs the statistic '
                              'keywords %s' % ', '.join(missing))
-        if not self.has_hist:
-            self.get_hist()
         def conv(v):
             try:
                 return float(v)
@@ -5036,6 +5051,9 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
         # term fails); exact_check_bound:1 compares every computed coinc with
         # its upper bound (pycbc_coinc_findtrigs then filters nothing)
         self.compute_flow = bool(conv(ex.pop('flow', 0)))
+        if self.compute_flow:
+            raise ValueError('exact_flow:1 is not available: the flow models '
+                             'are not used by this statistic')
         self.check_bound = bool(conv(ex.pop('check_bound', 0)))
         self.single_dtype.append(('exact_c', numpy.float32))
         self.single_dtype.append(('exact_rho', numpy.float32))
@@ -5244,10 +5262,14 @@ class ExpFitFgBgNormMARGExactStatistic(ExpFitFgBgNormMARGStatistic):
         loglr = base + snr_terms + ex
         bad = ~numpy.isfinite(loglr)
         if bad.any():
-            if not self.compute_flow:
-                flow[bad] = flow_stat(bad)
-                self.last_flow = flow.copy()
-            loglr[bad] = flow[bad]
+            # the phasetd_exp_fit_fgbg_norm_tha statistic for these coincs:
+            # same single-ifo noise rates and sensitivity terms, histogram
+            # coincident term
+            sl = numpy.array(slide, ndmin=1)
+            sl = sl[bad] if len(sl) == n else numpy.repeat(sl, int(bad.sum()))
+            loglr[bad] = self.tha.rank_stat_coinc(
+                [(ifo, st[bad]) for ifo, st in s], sl, step, to_shift,
+                **kwargs)
         self.n_exact += int((~bad).sum())
         self.n_fallback += int(bad.sum())
         if self.check_bound:

@@ -547,9 +547,10 @@ else:
     ldatas = p.map(process_template, list(template_ids))
 
 if hasattr(rank_method, 'n_exact'):
-    logging.info('Exact coincident term computed for %d coincs, flow value '
-                 'used for %d (exact term not available)',
-                 rank_method.n_exact, rank_method.n_fallback)
+    logging.info('Exact coincident term computed for %d coincs, '
+                 'phasetd_exp_fit_fgbg_norm_tha used for %d (exact term '
+                 'not available)', rank_method.n_exact,
+                 rank_method.n_fallback)
     ex = rank_method.exact
     logging.info('Exact term settings: method %s, quiet nodes (delay, '
                  'azimuth, polarisation) %s every %d-th orientation, loud '
