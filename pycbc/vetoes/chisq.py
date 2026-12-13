@@ -686,7 +686,7 @@ class SingleDetTHAPowerChisq(SingleDetPowerChisq):
         return c2 * Ep[ta_idx].conj() - s2 * Ec[ta_idx].conj()
 
     def values(self, corrs, snrv, snr_norm, indices, templates,
-               grid, raws, segment_psd, ta_idx, psi):
+               grid, raws, segment_psd, ta_idx, psi, ep_ec=None):
         """ Calculate the chisq at points given by indices.
 
         Same overall structure as the original implementation (build a
@@ -734,6 +734,13 @@ class SingleDetTHAPowerChisq(SingleDetPowerChisq):
             for triggers with no marginalization grid coverage -- those
             triggers get chisq = NaN (there is no other reconstruction
             to fall back to any more).
+        ep_ec : tuple of 2 (n_grid, 5) complex arrays, optional
+            The whole-grid (Ep, Ec) for this template and segment, if the
+            caller already has them (pycbc_inspiral_tha passes the ones
+            it built for marg_lnl, so the Gram matrix is not built a
+            second time). Must come from the same grid, raws and
+            segment_psd. If None (default), computed here with
+            _compute_ep_ec.
 
         Returns
         -------
@@ -775,7 +782,9 @@ class SingleDetTHAPowerChisq(SingleDetPowerChisq):
                 # there's a grid for this template; if grid is None,
                 # every ta_idx below will be -1 (see pycbc_inspiral_tha)
                 # and Ep/Ec are never read.
-                if grid is not None:
+                if grid is not None and ep_ec is not None:
+                    Ep, Ec = ep_ec
+                elif grid is not None:
                     Ep, Ec = self._compute_ep_ec(grid, raws, segment_psd)
                 else:
                     Ep = Ec = None
