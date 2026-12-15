@@ -401,6 +401,43 @@ def fold_psi(Ep, Ec, hh_pp, hh_cc, hh_pc, dpsi, weights_ta, n_psi):
     return M.reshape(-1, 5), hh.reshape(-1), ln_weight.reshape(-1), psi_grid
 
 
+def cap_to_quadrature_snr(marg_lnl, marg_snr, z, rtol=1e-4, atol=1e-4):
+    """
+    Cap marg_lnl at |z|^2/2 and marg_snr at |z|, where |z| is the
+    quadrature sum of the per-harmonic SNRs z (shape (5, n_triggers)).
+
+    For any correctly computed trigger these caps never bind: every grid
+    point's ln L is at most |z|^2/2 (Cauchy-Schwarz in the orthonormal
+    harmonic basis), the grid weights sum to one, so the log-sum-exp
+    marg_lnl and the best point's SNR marg_snr cannot exceed them (the
+    'marginalize' method only adds a non-positive distance/phase Occam
+    term). A value above the cap therefore means the computation itself
+    went wrong -- in O4a chunk 1 one faulty worker node occasionally
+    returned a per-grid-point ln L exactly 4x too large. Capping keeps
+    such a trigger (no job failure) at the largest value it could
+    legitimately have had, instead of the corrupted one.
+
+    rtol/atol absorb float32 rounding of the stored columns.
+
+    Returns
+    -------
+    marg_lnl, marg_snr : arrays (copies, same dtype as the inputs)
+    capped : bool array, True where either value was capped
+    """
+    z = np.asarray(z)
+    z = z[:, None] if z.ndim == 1 else z
+    quad_snr = np.sqrt(np.sum(np.abs(z) ** 2, axis=0))
+    lnl_cap = 0.5 * quad_snr ** 2
+    marg_lnl = np.array(marg_lnl, copy=True)
+    marg_snr = np.array(marg_snr, copy=True)
+    with np.errstate(invalid='ignore'):
+        over_lnl = marg_lnl > lnl_cap * (1 + rtol) + atol
+        over_snr = marg_snr > quad_snr * (1 + rtol) + atol
+    marg_lnl[over_lnl] = lnl_cap[over_lnl]
+    marg_snr[over_snr] = quad_snr[over_snr]
+    return marg_lnl, marg_snr, over_lnl | over_snr
+
+
 def marginalize_for_psd(template_grid, raws, psd, z, n_psi=16, method='max',
                         lookup_table=None, return_bestfit=False,
                         ep_ec_hh=None):

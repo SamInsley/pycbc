@@ -632,6 +632,31 @@ def template_triggers(t_num):
             # than trying to re-match marg_theta/marg_alpha back to a row
             # of theta_grid/alpha_grid.
             out_vals['marg_ta_idx'] = numpy.asarray(marg_ta_idx, dtype=numpy.int32)
+            # Safeguard: a correctly computed trigger always has
+            # marg_lnl <= |z|^2/2 and marg_snr <= |z| (|z| = quadrature
+            # sum of the harmonic SNRs). Anything above that is a
+            # corrupted computation (seen in O4a chunk 1 from one faulty
+            # worker node); cap it there rather than failing the job,
+            # before the marg_lnl threshold below is applied.
+            (out_vals['marg_lnl'], out_vals['marg_snr'],
+             _capped) = tha_marginalize.cap_to_quadrature_snr(
+                out_vals['marg_lnl'], out_vals['marg_snr'], marg_z)
+            if numpy.any(_capped):
+                # Reporting only -- never let the log message itself stop
+                # the job.
+                try:
+                    _times = ', '.join(
+                        '%.3f' % x for x in
+                        (idx[_capped][:5] + stilde.cumulative_index)
+                        / snrsq_full.sample_rate + opt.gps_start_time)
+                except Exception:
+                    _times = 'unavailable'
+                logging.warning(
+                    "Template %d: capped marg_lnl/marg_snr at the "
+                    "quadrature-sum SNR for %d of %d triggers (end times "
+                    "%s) -- the marginalization returned a value it "
+                    "cannot legitimately reach",
+                    t_num, int(numpy.sum(_capped)), len(_capped), _times)
         else:
             out_vals['marg_lnl'] = numpy.full(len(snrv_full), numpy.nan,
                                               dtype=float32)
